@@ -2,6 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/server'
 import type { Database, Json } from '@/types/database'
 import { mondayOfYMD } from '@/lib/week'
+import { crearSesionBistro } from './token-session'
 import {
   fetchTransactions,
   parseTransactionDateTime,
@@ -148,7 +149,11 @@ function normalize(s: string): string {
 // Token cache (DB-persisted)
 // ============================================================================
 
-async function getValidToken(client: Client, tenantId: string): Promise<string> {
+async function getValidToken(
+  client: Client,
+  tenantId: string,
+  forzarNuevo = false,
+): Promise<string> {
   const { data: credsRow, error } = await client.rpc('bistro_get_credentials', {
     p_tenant_id: tenantId,
   })
@@ -157,7 +162,12 @@ async function getValidToken(client: Client, tenantId: string): Promise<string> 
   if (!creds?.username || !creds?.password) throw new Error('Credenciales Bistrosoft no configuradas')
 
   const expiresAt = creds.last_token_expires_at ? new Date(creds.last_token_expires_at) : null
-  if (creds.last_token && expiresAt && expiresAt.getTime() - Date.now() > TOKEN_REFRESH_BUFFER_MS) {
+  if (
+    !forzarNuevo &&
+    creds.last_token &&
+    expiresAt &&
+    expiresAt.getTime() - Date.now() > TOKEN_REFRESH_BUFFER_MS
+  ) {
     return creds.last_token
   }
 
@@ -795,7 +805,7 @@ export async function syncRange(
   let rawSample: string | null = null
 
   try {
-    const token = await getValidToken(client, tenantId)
+    const conToken = crearSesionBistro((forzarNuevo) => getValidToken(client, tenantId, forzarNuevo))
     const maps = await loadMatchMaps(client, tenantId)
 
     // shop_code por defecto: el configurado en bistro_credentials. Si no hay,
@@ -821,13 +831,15 @@ export async function syncRange(
     while (hasMore) {
       if (!primeraRequest) await new Promise((r) => setTimeout(r, 5200))
       primeraRequest = false
-      const res = await fetchTransactions(token, {
-        from: params.from,
-        to: params.to,
-        page,
-        limit: PAGE_LIMIT,
-        shopCodes: params.shopCodes ?? (credRow?.shop_code ? [credRow.shop_code] : undefined),
-      })
+      const res = await conToken((token) =>
+        fetchTransactions(token, {
+          from: params.from,
+          to: params.to,
+          page,
+          limit: PAGE_LIMIT,
+          shopCodes: params.shopCodes ?? (credRow?.shop_code ? [credRow.shop_code] : undefined),
+        }),
+      )
       pages++
       if (res.rawSample) rawSample = res.rawSample
       for (const tx of res.transactions ?? []) {
